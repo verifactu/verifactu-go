@@ -1,0 +1,8 @@
+{
+    "secret": "whsec_test_6f1d2c3b4a5968778695a4b3c2d1e0f1",
+    "t": 1795776000,
+    "body": "{\"id\":\"evt_01JDV8B2C3D4E5F6G7H8J9K0LA\",\"type\":\"record.accepted\",\"api_version\":\"2026-11-27\",\"created_at\":\"2026-11-27T10:00:00Z\",\"environment\":\"test\",\"data\":{\"id\":\"rec_01JDV7A2B3C4D5E6F7G8H9J0KA\",\"status\":\"accepted\",\"note\":\"Pago en efectivo — ñ\"}}",
+    "header": "t=1795776000,v1=b4ca9cad6f6c931727fef1de4178774e82633683a942bab33f6615622a1210a9",
+    "tampered_body": "{\"id\":\"evt_01JDV8B2C3D4E5F6G7H8J9K0LA\",\"type\":\"record.accepted\",\"api_version\":\"2026-11-27\",\"created_at\":\"2026-11-27T10:00:00Z\",\"environment\":\"test\",\"data\":{\"id\":\"rec_01JDV7A2B3C4D5E6F7G8H9J0KA\",\"status\":\"rejected\",\"note\":\"Pago en efectivo — ñ\"}}",
+    "tolerance_seconds": 300
+}
