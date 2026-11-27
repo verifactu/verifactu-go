@@ -29,7 +29,7 @@ import (
 )
 
 // Version is the SDK version.
-const Version = "0.1.1"
+const Version = "0.1.0"
 
 // DefaultBaseURL is the production API. The SDK appends /v1/... to it.
 const DefaultBaseURL = "https://api.verifactu.com"
