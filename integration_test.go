@@ -136,3 +136,43 @@ func TestIntegration(t *testing.T) {
 		t.Fatalf("not found: %v", err)
 	}
 }
+
+// Runs the README quick start bodies against the real API.
+func TestReadmeQuickStart(t *testing.T) {
+	key, base := os.Getenv("VERIFACTU_API_KEY"), os.Getenv("VERIFACTU_BASE_URL")
+	if key == "" || base == "" || os.Getenv("VERIFACTU_TEST_NIF") == "" {
+		t.Skip("VERIFACTU_API_KEY, VERIFACTU_BASE_URL and VERIFACTU_TEST_NIF not set")
+	}
+	ctx := context.Background()
+	client := NewClient(key, WithBaseURL(base))
+
+	issuer, err := client.CreateIssuer(ctx, map[string]any{
+		"nif": "89890001K", "legal_name": "Tienda Ejemplo SL",
+		"reference": "customer-1042", "issuance_model": "own",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerID := issuer.Data["id"].(string)
+
+	res, err := client.CreateRecords(ctx, issuerID, map[string]any{"records": []any{
+		map[string]any{
+			"operation": "registration", "reference": "order-5531",
+			"invoice_number": "A-2026-0001", "issue_date": "2026-11-27",
+			"invoice_type": "F1", "description": "Venta de material de oficina",
+			"recipients": []any{map[string]any{"name": "Cliente Ejemplo SL", "nif": "89890002E"}},
+			"lines": []any{map[string]any{
+				"regime_key": "01", "tax": "01", "qualification": "S1", "tax_rate": "21", "base": "100.00",
+			}},
+			"total_tax_amount": "21.00", "total_amount": "121.00",
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := res.Data["records"].([]any)[0].(map[string]any)
+	if rec["hash"] == nil || rec["qr"].(map[string]any)["url"] == nil {
+		t.Fatalf("no hash/qr: %+v", rec)
+	}
+	t.Log(rec["hash"], rec["qr"].(map[string]any)["url"])
+}

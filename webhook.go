@@ -29,7 +29,7 @@ func WithNow(t time.Time) VerifyOption {
 }
 
 func sigError(detail string) *Error {
-	return &Error{Kind: KindSignature, Code: "vf.webhook.invalid_signature", Title: "invalid webhook signature", Detail: detail}
+	return &Error{Kind: KindSignature, Title: "invalid webhook signature", Detail: detail}
 }
 
 // Verify checks the Verifactu-Signature header ("t=<unix>,v1=<hex>") of a

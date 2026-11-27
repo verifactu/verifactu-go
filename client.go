@@ -10,11 +10,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	mrand "math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,7 +29,7 @@ import (
 )
 
 // Version is the SDK version.
-const Version = "0.1.0"
+const Version = "0.1.1"
 
 // DefaultBaseURL is the production API. The SDK appends /v1/... to it.
 const DefaultBaseURL = "https://api.verifactu.com"
@@ -36,8 +40,15 @@ type Client struct {
 	baseURL     string
 	maxRetries  int
 	httpClient  *http.Client
+	timeout     time.Duration // 0 = keep the HTTP client's own timeout
 	backoffBase time.Duration
 }
+
+// String never shows the API key.
+func (c Client) String() string { return "verifactu.Client{baseURL: " + c.baseURL + "}" }
+
+// GoString never shows the API key.
+func (c Client) GoString() string { return c.String() }
 
 // Option configures NewClient.
 type Option func(*Client)
@@ -45,14 +56,26 @@ type Option func(*Client)
 // WithBaseURL sets the API base URL, without /v1.
 func WithBaseURL(u string) Option { return func(c *Client) { c.baseURL = strings.TrimRight(u, "/") } }
 
-// WithTimeout sets the timeout of each HTTP attempt (default 30 s).
-func WithTimeout(d time.Duration) Option { return func(c *Client) { c.httpClient.Timeout = d } }
+// WithTimeout sets the timeout of each HTTP attempt (default 30 s). It is
+// applied to a private copy of the HTTP client, after all options, so the
+// order of options does not matter and a client given to WithHTTPClient is
+// never modified.
+func WithTimeout(d time.Duration) Option { return func(c *Client) { c.timeout = d } }
 
 // WithMaxRetries sets the maximum number of retries (default 2).
 func WithMaxRetries(n int) Option { return func(c *Client) { c.maxRetries = n } }
 
-// WithHTTPClient replaces the HTTP client. A later WithTimeout changes its Timeout.
-func WithHTTPClient(h *http.Client) Option { return func(c *Client) { c.httpClient = h } }
+// WithHTTPClient replaces the HTTP client. The SDK works on a copy, so the
+// caller's client is never modified. The SDK never follows redirects on its
+// own default client; a client given here keeps its own CheckRedirect, so set
+// CheckRedirect to return http.ErrUseLastResponse on it, otherwise a redirect
+// would carry the API key to another host.
+func WithHTTPClient(h *http.Client) Option {
+	return func(c *Client) {
+		cp := *h
+		c.httpClient = &cp
+	}
+}
 
 // NewClient builds a client. If apiKey is empty, VERIFACTU_API_KEY is used.
 func NewClient(apiKey string, opts ...Option) *Client {
@@ -63,14 +86,20 @@ func NewClient(apiKey string, opts ...Option) *Client {
 		apiKey:      apiKey,
 		baseURL:     DefaultBaseURL,
 		maxRetries:  2,
-		httpClient:  &http.Client{Timeout: 30 * time.Second},
+		httpClient:  &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect},
 		backoffBase: 500 * time.Millisecond,
 	}
 	for _, o := range opts {
 		o(c)
 	}
+	if c.timeout > 0 {
+		c.httpClient.Timeout = c.timeout
+	}
 	return c
 }
+
+// noRedirect makes the HTTP client return a 3xx response as it is.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // Response is the result of a successful call.
 type Response struct {
@@ -131,6 +160,7 @@ func (c *Client) do(ctx context.Context, method, path string, query Params, body
 	}
 	target := c.baseURL + "/v1" + path + query.encode()
 
+	transportFailed := false // the previous attempt ended without a usable response
 	for attempt := 0; ; attempt++ {
 		var rd io.Reader
 		if payload != nil {
@@ -157,28 +187,39 @@ func (c *Client) do(ctx context.Context, method, path string, query Params, body
 			resp.Body.Close()
 		}
 		if err != nil {
-			if ctx.Err() != nil || attempt >= c.maxRetries {
+			if ctx.Err() != nil || attempt >= c.maxRetries || !retryableTransport(err) {
 				return nil, &Error{Kind: KindConnection, Detail: "request failed", Cause: err}
 			}
 			if serr := sleepCtx(ctx, c.backoff(attempt)); serr != nil {
 				return nil, &Error{Kind: KindConnection, Detail: "request failed", Cause: serr}
 			}
+			transportFailed = true
 			continue
 		}
 
-		if shouldRetryStatus(resp.StatusCode) && attempt < c.maxRetries {
-			delay := c.backoff(attempt)
-			if ra, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
-				delay = time.Duration(ra) * time.Second
-			}
-			if serr := sleepCtx(ctx, delay); serr != nil {
-				return nil, &Error{Kind: KindConnection, Detail: "request cancelled", Cause: serr}
-			}
-			continue
-		}
-
+		var apiErr *Error
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			return nil, newAPIError(resp, raw)
+			apiErr = newAPIError(resp, raw)
+			// A DELETE whose earlier attempt may have been processed: a 404 now means it was.
+			if method == http.MethodDelete && transportFailed && resp.StatusCode == 404 {
+				return &Response{Status: 204, RequestID: apiErr.RequestID, Header: resp.Header}, nil
+			}
+			if shouldRetry(resp.StatusCode, apiErr.Code) && attempt < c.maxRetries {
+				delay := c.backoff(attempt)
+				if ra, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
+					delay = time.Duration(ra) * time.Second
+				}
+				// Waiting past the context deadline would only hide this error.
+				if dl, ok := ctx.Deadline(); ok && time.Now().Add(delay).After(dl) {
+					return nil, apiErr
+				}
+				if serr := sleepCtx(ctx, delay); serr != nil {
+					return nil, &Error{Kind: KindConnection, Detail: "request cancelled", Cause: serr}
+				}
+				transportFailed = false
+				continue
+			}
+			return nil, apiErr
 		}
 		out := &Response{
 			Status:    resp.StatusCode,
@@ -217,8 +258,36 @@ func newAPIError(resp *http.Response, raw []byte) *Error {
 	return e
 }
 
-// shouldRetryStatus: only 429 and 503 are retried.
+// shouldRetryStatus: 429 and 503 are always retried.
 func shouldRetryStatus(status int) bool { return status == 429 || status == 503 }
+
+// shouldRetry adds 409 vf.idempotency.in_progress: the first attempt with the
+// same key is still running.
+func shouldRetry(status int, code string) bool {
+	return shouldRetryStatus(status) || (status == 409 && code == "vf.idempotency.in_progress")
+}
+
+// retryableTransport reports whether a transport error may mean the request
+// did not arrive (refused, reset, timeout, EOF). Certificate errors and bad
+// URLs are final.
+func retryableTransport(err error) bool {
+	var certErr *tls.CertificateVerificationError
+	var unknownAuth x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	var invalidCert x509.CertificateInvalidError
+	if errors.As(err, &certErr) || errors.As(err, &unknownAuth) || errors.As(err, &hostErr) || errors.As(err, &invalidCert) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var nerr net.Error
+	return errors.As(err, &nerr) && nerr.Timeout()
+}
 
 // parseRetryAfter reads a Retry-After in seconds, capped at 60.
 func parseRetryAfter(v string) (int, bool) {
@@ -232,8 +301,20 @@ func parseRetryAfter(v string) (int, bool) {
 	return n, true
 }
 
+// maxBackoff caps the exponential wait before jitter.
+const maxBackoff = 30 * time.Second
+
 func (c *Client) backoff(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 6 {
+		attempt = 6
+	}
 	d := float64(c.backoffBase) * math.Pow(2, float64(attempt))
+	if d > float64(maxBackoff) {
+		d = float64(maxBackoff)
+	}
 	return time.Duration(d * (1 + 0.25*mrand.Float64()))
 }
 
@@ -258,7 +339,14 @@ func newUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
-func esc(id string) string { return url.PathEscape(id) }
+// esc percent-encodes an id as one path segment. An empty id, "." or ".."
+// is an argument error: it would change the path.
+func esc(id string) (string, error) {
+	if id == "" || id == "." || id == ".." {
+		return "", &Error{Kind: KindArgument, Detail: fmt.Sprintf("invalid id %q", id)}
+	}
+	return url.PathEscape(id), nil
+}
 
 // Issuers
 
@@ -274,29 +362,49 @@ func (c *Client) ListIssuers(ctx context.Context, params Params) (*Response, err
 
 // GetIssuer calls GET /v1/issuers/{id}.
 func (c *Client) GetIssuer(ctx context.Context, id string) (*Response, error) {
-	return c.do(ctx, "GET", "/issuers/"+esc(id), nil, nil, nil)
+	p, err := esc(id)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, "GET", "/issuers/"+p, nil, nil, nil)
 }
 
 // UpdateIssuer calls PATCH /v1/issuers/{id}.
 func (c *Client) UpdateIssuer(ctx context.Context, id string, body any) (*Response, error) {
-	return c.do(ctx, "PATCH", "/issuers/"+esc(id), nil, body, nil)
+	p, err := esc(id)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, "PATCH", "/issuers/"+p, nil, body, nil)
 }
 
 // Records
 
 // CreateRecords calls POST /v1/issuers/{id}/records.
 func (c *Client) CreateRecords(ctx context.Context, issuerID string, body any, opts ...CallOption) (*Response, error) {
-	return c.do(ctx, "POST", "/issuers/"+esc(issuerID)+"/records", nil, body, opts)
+	p, err := esc(issuerID)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, "POST", "/issuers/"+p+"/records", nil, body, opts)
 }
 
 // ListRecords calls GET /v1/issuers/{id}/records (params: status, invoice_number, cursor, limit, ...).
 func (c *Client) ListRecords(ctx context.Context, issuerID string, params Params) (*Response, error) {
-	return c.do(ctx, "GET", "/issuers/"+esc(issuerID)+"/records", params, nil, nil)
+	p, err := esc(issuerID)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, "GET", "/issuers/"+p+"/records", params, nil, nil)
 }
 
 // GetRecord calls GET /v1/records/{id}.
 func (c *Client) GetRecord(ctx context.Context, id string) (*Response, error) {
-	return c.do(ctx, "GET", "/records/"+esc(id), nil, nil, nil)
+	p, err := esc(id)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, "GET", "/records/"+p, nil, nil, nil)
 }
 
 // Webhooks
@@ -311,19 +419,33 @@ func (c *Client) ListWebhooks(ctx context.Context, params Params) (*Response, er
 	return c.do(ctx, "GET", "/webhooks", params, nil, nil)
 }
 
-// DeleteWebhook calls DELETE /v1/webhooks/{id}. Response.Data is nil.
+// DeleteWebhook calls DELETE /v1/webhooks/{id}. Response.Data is nil. If a retry
+// after a transport error gets 404, the first attempt was processed and the
+// call succeeds with Status 204.
 func (c *Client) DeleteWebhook(ctx context.Context, id string) (*Response, error) {
-	return c.do(ctx, "DELETE", "/webhooks/"+esc(id), nil, nil, nil)
+	p, err := esc(id)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, "DELETE", "/webhooks/"+p, nil, nil, nil)
 }
 
 // ListDeliveries calls GET /v1/webhooks/{id}/deliveries.
 func (c *Client) ListDeliveries(ctx context.Context, webhookID string, params Params) (*Response, error) {
-	return c.do(ctx, "GET", "/webhooks/"+esc(webhookID)+"/deliveries", params, nil, nil)
+	p, err := esc(webhookID)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, "GET", "/webhooks/"+p+"/deliveries", params, nil, nil)
 }
 
 // Redeliver calls POST /v1/webhooks/deliveries/{id}/redeliver.
 func (c *Client) Redeliver(ctx context.Context, deliveryID string, opts ...CallOption) (*Response, error) {
-	return c.do(ctx, "POST", "/webhooks/deliveries/"+esc(deliveryID)+"/redeliver", nil, nil, opts)
+	p, err := esc(deliveryID)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, "POST", "/webhooks/deliveries/"+p+"/redeliver", nil, nil, opts)
 }
 
 // Usage
